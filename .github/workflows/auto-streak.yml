@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - name: Set Timezone to Asia/Jakarta (WIB)
         run: sudo timedatectl set-timezone Asia/Jakarta

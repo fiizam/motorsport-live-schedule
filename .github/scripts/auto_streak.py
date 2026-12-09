@@ -7,6 +7,7 @@ import random
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -31,6 +32,28 @@ def git(directory, env, *args, check=True):
         ["git", *args], cwd=directory, env=env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check,
     )
+
+
+def calendar_allows(day):
+    site = "https://fii-ai-cloud-bot.vercel.app"
+    oidc_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    separator = "&" if "?" in oidc_url else "?"
+    req = urllib.request.Request(
+        oidc_url + separator + urllib.parse.urlencode({"audience": site + "/streak"}),
+        headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+    with urllib.request.urlopen(req, timeout=12) as response:
+        identity = json.load(response)["value"]
+    req = urllib.request.Request(site + "/api/webhook?action=streak-policy", data=b"{}",
+                                 headers={"Authorization": "Bearer " + identity,
+                                          "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        state = json.load(response)
+    if state.get("date") != day.isoformat() or type(state.get("off")) is not bool:
+        raise RuntimeError("Invalid or expired WIB schedule. No commits published.")
+    if state["off"]:
+        print(f"Auto-streak libur pada {day} WIB: {state['reason']}")
+        return False
+    return True
 
 
 def publish(directory, env, day, run_id, manual):
@@ -66,6 +89,8 @@ def publish(directory, env, day, run_id, manual):
         # Publish the complete batch in one fast-forward. If another job or a
         # human pushed first, recompute the remainder on the updated branch.
         git(directory, env, "diff", "--quiet", base, "HEAD")
+        if not manual and not calendar_allows(day):
+            return 0, target
         push = git(directory, env, "push", "--porcelain", "origin", "HEAD:refs/heads/main", check=False)
         if push.returncode == 0:
             unchanged = any(line.startswith("=\t") for line in push.stdout.splitlines())
@@ -115,6 +140,8 @@ def main():
     day = run_day(token, run_id)
     if not manual and day != datetime.now(WIB).date():
         print(f"Scheduled run for {day} WIB has expired.")
+        return
+    if not manual and not calendar_allows(day):
         return
     # Earlier runs on the rollout day used unlabelled commits and cannot be
     # reliably split into automatic and manual activity retroactively.
