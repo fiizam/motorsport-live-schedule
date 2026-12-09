@@ -60,14 +60,16 @@ def publish(directory, env, day, run_id, manual):
             git(directory, env, "add", "--", "README.md")
             # A one-commit remainder can preserve the exact original tree, too.
             git(directory, env, "commit", "--quiet", "--allow-empty", "-m",
-                f"chore(streak): {group} {index}/{target} [skip ci]", "-m", marker)
+                f"chore(streak): {group} {index}/{target} [skip ci]", "-m",
+                f"{marker}\nNgobsAI-Run: {run_id}")
 
         # Publish the complete batch in one fast-forward. If another job or a
         # human pushed first, recompute the remainder on the updated branch.
         git(directory, env, "diff", "--quiet", base, "HEAD")
         push = git(directory, env, "push", "--porcelain", "origin", "HEAD:refs/heads/main", check=False)
         if push.returncode == 0:
-            return remaining, target
+            unchanged = any(line.startswith("=\t") for line in push.stdout.splitlines())
+            return (0 if unchanged else remaining), target
         git(directory, env, "fetch", "--quiet", "origin", "refs/heads/main")
         remote = git(directory, env, "rev-parse", "FETCH_HEAD").stdout.strip()
         if remote == base:
