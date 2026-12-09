@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: 'Paksa tambah 2 kontribusi sekarang (abaikan cek target harian)?'
+        description: 'Manual: tambah 2 commit di luar target otomatis harian (2-12)?'
         required: false
         default: 'false'
         type: choice
@@ -45,7 +45,6 @@ jobs:
           TZ: "Asia/Jakarta"
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
           GITHUB_USERNAME: fiizam
-          TARGET_DAILY: "2"
           FORCE_RUN: ${{ github.event.inputs.force || 'false' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

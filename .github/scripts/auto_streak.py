@@ -1,241 +1,143 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-GitHub Actions Auto Streak Script (v2.0)
-- Multi-repository rotation (5 target repos)
-- Prioritas eksekusi jam pagi (WIB)
-- Variasi pesan commit realistis
-- Dukungan notifikasi WhatsApp (CallMeBot)
-"""
-
-import os
-import sys
+"""Publish the daily WIB quota or a separate two-commit manual request."""
+import base64
 import json
-import time
+import os
+from pathlib import Path
 import random
-import tempfile
-import shutil
-import urllib.request
-import urllib.parse
-import urllib.error
 import subprocess
-from datetime import datetime, timezone, timedelta
+import tempfile
+import time
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
 
-# Daftar repository publik target rotasi
-ROTATION_REPOS = [
-    {"name": "motorsport-live-schedule", "branch": "main", "file": "README.md"},
-    {"name": "samurai-analytics", "branch": "main", "file": "README.md"},
-    {"name": "ChronoStream", "branch": "main", "file": "README.md"},
-    {"name": "dashboard-desa", "branch": "main", "file": "README.md"},
-    {"name": "seafarer-logistic-company", "branch": "main", "file": "README.md"}
-]
+WIB = timezone(timedelta(hours=7))
+REPOS = (
+    "motorsport-live-schedule", "samurai-analytics", "ChronoStream",
+    "dashboard-desa", "seafarer-logistic-company",
+)
 
-# Variasi pesan commit realistis dengan tag [skip ci] agar tidak memakan kuota build hosting (Vercel/Netlify)
-COMMIT_MESSAGE_PAIRS = [
-    (
-        "docs: update documentation formatting references [skip ci]",
-        "docs: finalize readme typography consistency [skip ci]"
-    ),
-    (
-        "docs: refresh readme structure and badge links [skip ci]",
-        "docs: sync documentation styling details [skip ci]"
-    ),
-    (
-        "style: align markdown sections and spacing [skip ci]",
-        "style: format readme document hierarchy [skip ci]"
-    ),
-    (
-        "chore(docs): clean up markdown trailing formatting [skip ci]",
-        "chore(docs): polish documentation layout [skip ci]"
-    )
-]
 
-def get_today_contributions(username: str, token: str, offset_hours: int = 7) -> tuple[int, str]:
-    tz = timezone(timedelta(hours=offset_hours))
-    now = datetime.now(tz)
-    start_iso = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-    end_iso = now.isoformat()
-    today_str = now.strftime("%Y-%m-%d")
+def daily_target(day):
+    # A reproducible draw per WIB day, excluding yesterday's draw.
+    rng = random.Random("ngobsai-daily-quota-v1")
+    target = 0
+    for _ in range((day - date(2020, 1, 1)).days + 1):
+        target = rng.choice([n for n in range(2, 13) if n != target])
+    return target
 
-    query = """
-    query($login: String!, $from: DateTime!, $to: DateTime!) {
-      user(login: $login) {
-        contributionsCollection(from: $from, to: $to) {
-          contributionCalendar {
-            totalContributions
-          }
-        }
-      }
-    }
-    """
-    payload = json.dumps({
-        "query": query,
-        "variables": {"login": username, "from": start_iso, "to": end_iso}
-    }).encode("utf-8")
 
-    req = urllib.request.Request(
-        "https://api.github.com/graphql",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "GitHubAutoStreakAction/2.0",
-            "Content-Type": "application/json",
-        }
+def git(directory, env, *args, check=True):
+    return subprocess.run(
+        ["git", *args], cwd=directory, env=env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check,
     )
 
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
 
-    if "errors" in data:
-        raise RuntimeError(f"GraphQL Error: {data['errors']}")
+def publish(directory, env, day, run_id, manual):
+    timestamp = datetime.now(WIB).isoformat(timespec="seconds")
+    env = dict(env, GIT_AUTHOR_DATE=timestamp, GIT_COMMITTER_DATE=timestamp)
+    target = 2 if manual else daily_target(day)
+    group = f"manual/{run_id}" if manual else f"auto/{day}"
+    marker = f"NgobsAI-Streak: {group}"
+    for attempt in range(6):
+        git(directory, env, "fetch", "--quiet", "origin", "refs/heads/main")
+        base = git(directory, env, "rev-parse", "FETCH_HEAD").stdout.strip()
+        count = int(git(directory, env, "rev-list", "--count", f"--grep=^{marker}$", base).stdout)
+        remaining = target - count
+        if remaining <= 0:
+            return 0, target
 
-    count = (
-        data.get("data", {})
-        .get("user", {})
-        .get("contributionsCollection", {})
-        .get("contributionCalendar", {})
-        .get("totalContributions", 0)
-    )
-    return count, today_str
+        git(directory, env, "checkout", "--quiet", "--detach", base)
+        readme = directory / "README.md"
+        original = readme.read_bytes()
+        for step in range(1, remaining + 1):
+            index = count + step
+            if step == remaining:
+                readme.write_bytes(original)
+            else:
+                note = f"\n<!-- NgobsAI streak {group} {index}/{target} -->\n"
+                readme.write_bytes(original + note.encode("ascii"))
+            git(directory, env, "add", "--", "README.md")
+            # A one-commit remainder can preserve the exact original tree, too.
+            git(directory, env, "commit", "--quiet", "--allow-empty", "-m",
+                f"chore(streak): {group} {index}/{target} [skip ci]", "-m", marker)
 
-def run_git(args: list[str], cwd: str = ".", env_extra: dict = None) -> str:
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    res = subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", env=env)
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip()
-        raise RuntimeError(f"git {' '.join(args)} gagal di {cwd}: {err}")
-    return res.stdout.strip()
+        # Publish the complete batch in one fast-forward. If another job or a
+        # human pushed first, recompute the remainder on the updated branch.
+        git(directory, env, "diff", "--quiet", base, "HEAD")
+        push = git(directory, env, "push", "--porcelain", "origin", "HEAD:refs/heads/main", check=False)
+        if push.returncode == 0:
+            return remaining, target
+        git(directory, env, "fetch", "--quiet", "origin", "refs/heads/main")
+        remote = git(directory, env, "rev-parse", "FETCH_HEAD").stdout.strip()
+        if remote == base:
+            raise RuntimeError("Push failed; check branch permissions and repository rules.")
+        if git(directory, env, "merge-base", "--is-ancestor", "HEAD", remote, check=False).returncode == 0:
+            return remaining, target
+        time.sleep(min(2 ** attempt, 8))
+    raise RuntimeError("Branch kept changing. Retry this workflow run.")
 
-def send_telegram_notif(token: str, chat_id: str, repo_name: str, today_str: str, new_count: int):
-    if not token or not chat_id:
+
+def run_day(token, run_id):
+    # Actions keeps the same creation time and run ID when a run is retried.
+    url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=15) as response:
+        created = json.load(response)["created_at"]
+    return datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone(WIB).date()
+
+
+def notify(message):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat:
         return
-    msg = (
-        f"🟢 *Streak hari ini aman, bro!*\n\n"
-        f"📁 *Repo:* `{repo_name}`\n"
-        f"🟢 *Total Kontribusi Hari Ini:* {new_count} kontribusi\n"
-        f"📅 *Tanggal:* {today_str} (WIB)\n\n"
-        f"✅ *2 commit net-zero udah beres dipush ke GitHub!*"
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat, "text": message}).encode(),
+        headers={"Content-Type": "application/json"},
     )
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({
-        "chat_id": chat_id,
-        "text": msg,
-        "parse_mode": "Markdown"
-    }).encode("utf-8")
     try:
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            print("[✓] Notifikasi Telegram berhasil terkirim ke HP!")
-    except Exception as e:
-        print(f"[!] Gagal mengirim Telegram: {e}")
+        with urllib.request.urlopen(req, timeout=12):
+            pass
+    except OSError as exc:
+        print(f"Telegram notification failed ({type(exc).__name__}).")
+
 
 def main():
-    username = os.environ.get("GITHUB_USERNAME", "fiizam").strip()
-    token = os.environ.get("GH_TOKEN", "").strip()
-    target_daily = int(os.environ.get("TARGET_DAILY", "2"))
-    force_run = os.environ.get("FORCE_RUN", "false").lower() == "true"
-    tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-
-    if not token:
-        print("[ERROR] Secret 'PAT_TOKEN' belum terpasang!")
-        sys.exit(1)
-
-    print(f"[*] Memeriksa kontribusi GitHub untuk @{username}...")
-    count, today_str = get_today_contributions(username, token, offset_hours=7)
-    print(f"[*] Tanggal hari ini (WIB): {today_str}")
-    print(f"[*] Kontribusi tercatat   : {count} (Target harian: {target_daily})")
-
-    if not force_run and count >= target_daily:
-        print(f"[✓] Kontribusi hari ini sudah cukup ({count}/{target_daily}). Tidak perlu commit tambahan.")
+    token = os.environ["GH_TOKEN"].strip()
+    run_id = os.environ["GITHUB_RUN_ID"]
+    if not token or not run_id.isdecimal():
+        raise ValueError("Missing PAT_TOKEN or invalid GitHub Actions run ID.")
+    manual = os.getenv("FORCE_RUN", "false").lower() == "true"
+    day = run_day(token, run_id)
+    if not manual and day != datetime.now(WIB).date():
+        print(f"Scheduled run for {day} WIB has expired.")
         return
+    # Earlier runs on the rollout day used unlabelled commits and cannot be
+    # reliably split into automatic and manual activity retroactively.
+    if not manual and day == date(2026, 12, 10):
+        print("Daily quota starts with the next complete WIB day (2026-12-11).")
+        return
+    repo = REPOS[int(day.strftime("%Y%m%d")) % len(REPOS)]
+    owner = os.environ["GITHUB_USERNAME"]
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = dict(os.environ, TZ="Asia/Jakarta", GIT_TERMINAL_PROMPT="0",
+               GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+               GIT_CONFIG_VALUE_0=f"Authorization: Basic {auth}")
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        git(directory, env, "init", "--quiet")
+        git(directory, env, "remote", "add", "origin", f"https://github.com/{owner}/{repo}.git")
+        added, target = publish(directory, env, day, run_id, manual)
+    mode = "manual" if manual else "otomatis"
+    print(f"{day} WIB | {repo} | {mode} | target {target} | commit dikirim {added}")
+    if added:
+        message = f"{repo}: {added} commit {mode} berhasil dikirim."
+        if not manual:
+            message += f" Target otomatis {day} WIB tercapai ({target}/{target})."
+        notify(message)
 
-    # Pilih repository target secara deterministik per hari tapi variatif
-    date_int = int(today_str.replace("-", ""))
-    selected_repo_idx = date_int % len(ROTATION_REPOS)
-    target_repo_info = ROTATION_REPOS[selected_repo_idx]
-    target_repo_name = target_repo_info["name"]
-    target_branch = target_repo_info["branch"]
-    target_file = target_repo_info["file"]
-
-    print(f"[*] Hari ini terpilih repo rotasi: {target_repo_name} (branch: {target_branch})")
-
-    # Pilih variasi commit message secara acak
-    msg_pair = random.choice(COMMIT_MESSAGE_PAIRS)
-
-    # Cek apakah repo target adalah repo lokal saat ini (motorsport-live-schedule)
-    is_current_repo = (target_repo_name == "motorsport-live-schedule")
-    work_dir = "."
-    temp_dir = None
-
-    try:
-        if not is_current_repo:
-            temp_dir = tempfile.mkdtemp(prefix="streak_repo_")
-            repo_clone_url = f"https://x-access-token:{token}@github.com/{username}/{target_repo_name}.git"
-            print(f"[*] Melakukan clone ringan untuk {target_repo_name}...")
-            run_git(["clone", "--depth", "1", "--branch", target_branch, repo_clone_url, temp_dir])
-            work_dir = temp_dir
-            # Set identitas git di folder klon
-            run_git(["config", "user.name", username], cwd=work_dir)
-            run_git(["config", "user.email", "youngpiz890@gmail.com"], cwd=work_dir)
-
-        file_full_path = os.path.join(work_dir, target_file)
-        if not os.path.exists(file_full_path):
-            raise FileNotFoundError(f"File {target_file} tidak ditemukan di {target_repo_name}")
-
-        with open(file_full_path, "r", encoding="utf-8") as f:
-            original = f.read()
-
-        if len(original) < 5:
-            raise ValueError(f"Isi file {target_file} terlalu pendek.")
-
-        # Modifikasi 1 karakter di akhir
-        modified = original[:-1]
-
-        # Buat stempel waktu WIB (+0700) agar commit resmi tercatat di tanggal hari ini di Jakarta
-        tz_wib = timezone(timedelta(hours=7))
-        now_wib = datetime.now(tz_wib)
-        wib_git_date = now_wib.strftime("%Y-%m-%d %H:%M:%S +0700")
-        git_env = {
-            "TZ": "Asia/Jakarta",
-            "GIT_AUTHOR_DATE": wib_git_date,
-            "GIT_COMMITTER_DATE": wib_git_date
-        }
-
-        # COMMIT 1
-        with open(file_full_path, "w", encoding="utf-8") as f:
-            f.write(modified)
-        run_git(["add", target_file], cwd=work_dir)
-        run_git(["commit", "-m", msg_pair[0]], cwd=work_dir, env_extra=git_env)
-        print(f"[1/2] Mendorong commit 1 ke {target_repo_name}...")
-        run_git(["push", "origin", target_branch], cwd=work_dir)
-        print("[✓] Commit 1 terdorong (+1 kontribusi)")
-
-        time.sleep(3)
-
-        # COMMIT 2 (Kembalikan 100% utuh)
-        now_wib2 = datetime.now(tz_wib)
-        git_env["GIT_AUTHOR_DATE"] = now_wib2.strftime("%Y-%m-%d %H:%M:%S +0700")
-        git_env["GIT_COMMITTER_DATE"] = git_env["GIT_AUTHOR_DATE"]
-
-        with open(file_full_path, "w", encoding="utf-8") as f:
-            f.write(original)
-        run_git(["add", target_file], cwd=work_dir)
-        run_git(["commit", "-m", msg_pair[1]], cwd=work_dir, env_extra=git_env)
-        print(f"[2/2] Mendorong commit 2 ke {target_repo_name}...")
-        run_git(["push", "origin", target_branch], cwd=work_dir)
-        print("[✓] Commit 2 terdorong (+1 kontribusi)")
-        print(f"[✓] SUKSES! File {target_file} di {target_repo_name} kembali 100% utuh.")
-
-        # Kirim notifikasi Telegram jika token dan chat ID ada
-        new_count = count + 2
-        send_telegram_notif(tg_token, tg_chat_id, target_repo_name, today_str, new_count)
-
-    finally:
-        if temp_dir and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
 if __name__ == "__main__":
     main()
