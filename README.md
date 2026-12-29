@@ -24,5 +24,3 @@ A fast, real-time web app for tracking Formula 1 and MotoGP schedules. Built wit
 <!-- notification-test -->
 
 <!-- notification-emoji-fix -->
-
-<!-- NgobsAI streak auto/2026-12-30 4/5 -->
